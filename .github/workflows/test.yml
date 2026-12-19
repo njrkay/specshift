@@ -1,0 +1,34 @@
+# CI only. Nothing in this workflow runs when the plugin is installed or used.
+name: test
+on:
+  push:
+  pull_request:
+defaults:
+  run:
+    shell: bash
+jobs:
+  analyzer:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.9", "3.13"]
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Analyzer and YAML reader
+        run: python tests/test_specshift.py
+  submission:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Directory pre-submission rules
+        run: python3 tests/check_submission.py

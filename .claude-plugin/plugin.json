@@ -1,0 +1,18 @@
+{
+  "name": "specshift",
+  "displayName": "Specshift",
+  "version": "0.1.0",
+  "description": "Finds breaking changes between two versions of an OpenAPI 3.0/3.1 or Swagger 2.0 API description: removed endpoints, new required parameters and properties, changed types, narrowed enums and limits, removed response fields, tightened security. Gives a verdict, the semantic-version bump and a fix for each finding. Bundled offline analyzer reads JSON and YAML; nothing leaves your machine.",
+  "author": {
+    "name": "Karthik Renganathan",
+    "url": "https://github.com/njrkay"
+  },
+  "homepage": "https://github.com/njrkay/specshift",
+  "repository": "https://github.com/njrkay/specshift",
+  "documentationUrl": "https://github.com/njrkay/specshift/blob/main/README.md",
+  "supportUrl": "https://github.com/njrkay/specshift/issues",
+  "privacyPolicyUrl": "https://github.com/njrkay/specshift/blob/main/PRIVACY.md",
+  "termsOfServiceUrl": "https://github.com/njrkay/specshift/blob/main/LICENSE",
+  "license": "MIT",
+  "keywords": ["openapi", "swagger", "api", "breaking-changes", "semver", "api-design", "compatibility", "rest", "contract"]
+}

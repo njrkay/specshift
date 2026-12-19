@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Specshift">
+  <rect x="0" y="0" width="128" height="128" rx="26" fill="#0f172a"/>
+  <rect x="22" y="28" width="36" height="72" rx="6" fill="none" stroke="#e2e8f0" stroke-width="5"/>
+  <rect x="70" y="28" width="36" height="72" rx="6" fill="none" stroke="#a78bfa" stroke-width="5"/>
+  <path d="M31 46 H49 M31 60 H49 M31 74 H43" stroke="#e2e8f0" stroke-width="5" stroke-linecap="round"/>
+  <path d="M79 46 H97 M79 60 H91 M79 74 H97" stroke="#a78bfa" stroke-width="5" stroke-linecap="round"/>
+  <path d="M58 88 L70 88 M65 83 L70 88 L65 93" fill="none" stroke="#f472b6" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
