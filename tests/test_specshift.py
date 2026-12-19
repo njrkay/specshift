@@ -123,8 +123,12 @@ case("path removed", lambda n: P(n).pop("/orders/{orderId}"), ["PATH-REMOVED"], 
 case("operation removed", lambda n: P(n)["/orders/{orderId}"].pop("delete"), ["OPERATION-REMOVED"], "BREAKING")
 case("operation added", lambda n: P(n)["/orders/{orderId}"].update(
     {"patch": {"responses": {"200": {"description": "ok"}}}}), ["OPERATION-ADDED"], "COMPATIBLE")
-case("path param renamed only", lambda n: P(n).update({"/orders/{id}": P(n).pop("/orders/{orderId}")}),
-     ["PATH-PARAM-RENAMED"], "COMPATIBLE", absent=["PATH-REMOVED"])
+def rename_path_param(n):
+    item = P(n).pop("/orders/{orderId}")
+    item["parameters"][0]["name"] = "id"
+    P(n)["/orders/{id}"] = item
+case("path param renamed only", rename_path_param, ["PATH-PARAM-RENAMED"], "COMPATIBLE",
+     absent=["PATH-REMOVED", "PARAM-REMOVED", "PARAM-REQUIRED-ADDED"])
 case("operationId changed", lambda n: P(n)["/orders"]["get"].update({"operationId": "getOrders"}),
      ["OPERATION-ID-CHANGED"], "RISKY")
 
@@ -151,6 +155,22 @@ case("query param removed", lambda n: P(n)["/orders"]["get"]["parameters"].pop(1
 case("param moved query to header", lambda n: P(n)["/orders"]["get"]["parameters"][0].update({"in": "header"}),
      ["PARAM-LOCATION-CHANGED"], "BREAKING")
 
+case("query param style changed", lambda n: P(n)["/orders"]["get"]["parameters"][0].update({"style": "spaceDelimited"}),
+     ["PARAM-STYLE-CHANGED"], "BREAKING")
+def explode_base(n):
+    P(n)["/orders"]["get"]["parameters"].append(
+        {"name": "ids", "in": "query", "schema": {"type": "array", "items": {"type": "string"}}})
+old = base(); explode_base(old); new = copy.deepcopy(old)
+P(new)["/orders"]["get"]["parameters"][-1]["explode"] = False
+check("array query param explode changed", "PARAM-STYLE-CHANGED" in rules(old, new), sorted(rules(old, new)))
+new = copy.deepcopy(old); P(new)["/orders"]["get"]["parameters"][0]["explode"] = False
+check("explode on a single value is ignored", verdict(old, new) == "COMPATIBLE", sorted(rules(old, new)))
+case("param default added", lambda n: P(n)["/orders"]["get"]["parameters"][0]["schema"].update({"default": 20}),
+     want_verdict="COMPATIBLE")
+old = base(); P(old)["/orders"]["get"]["parameters"][0]["schema"]["default"] = 20
+new = copy.deepcopy(old); P(new)["/orders"]["get"]["parameters"][0]["schema"]["default"] = 50
+check("param default changed", "REQ-DEFAULT-CHANGED" in rules(old, new) and verdict(old, new) == "RISKY", sorted(rules(old, new)))
+
 # ---- request body
 case("new required request property", lambda n: (S(n)["NewOrder"]["required"].append("customerId"),
                                                  S(n)["NewOrder"]["properties"].update({"customerId": {"type": "string"}})),
@@ -170,6 +190,36 @@ case("nested item minimum raised", lambda n: S(n)["Line"]["properties"]["qty"].u
      ["REQ-CONSTRAINT-TIGHTENED"], "BREAKING")
 case("pattern added", lambda n: S(n)["Line"]["properties"]["sku"].update({"pattern": "^[A-Z]{3}-\\d+$"}),
      ["REQ-PATTERN-CHANGED"], "BREAKING")
+case("multipleOf added", lambda n: S(n)["Line"]["properties"]["qty"].update({"multipleOf": 5}),
+     ["REQ-CONSTRAINT-TIGHTENED"], "BREAKING")
+old = base(); S(old)["Line"]["properties"]["qty"]["multipleOf"] = 10
+new = copy.deepcopy(old); S(new)["Line"]["properties"]["qty"]["multipleOf"] = 5
+check("multipleOf 10 to 5 is compatible", "REQ-CONSTRAINT-TIGHTENED" not in rules(old, new), sorted(rules(old, new)))
+new = copy.deepcopy(old); S(new)["Line"]["properties"]["qty"]["multipleOf"] = 4
+check("multipleOf 10 to 4 breaks", "REQ-CONSTRAINT-TIGHTENED" in rules(old, new), sorted(rules(old, new)))
+case("exclusiveMinimum turned on (3.0)", lambda n: S(n)["Line"]["properties"]["qty"].update({"exclusiveMinimum": True}),
+     ["REQ-CONSTRAINT-TIGHTENED"], "BREAKING")
+def exclusive_30(n):
+    S(n)["Line"]["properties"]["qty"] = {"type": "integer", "minimum": 0, "exclusiveMinimum": True}
+old = base(); exclusive_30(old); new = copy.deepcopy(old)
+new["openapi"] = "3.1.0"; S(new)["Line"]["properties"]["qty"] = {"type": "integer", "exclusiveMinimum": 0}
+check("exclusiveMinimum 3.0 boolean to 3.1 number is the same bound", verdict(old, new) == "COMPATIBLE", sorted(rules(old, new)))
+S(new)["Line"]["properties"]["qty"] = {"type": "integer", "exclusiveMinimum": 1}
+check("exclusiveMinimum 3.1 raised", "REQ-CONSTRAINT-TIGHTENED" in rules(old, new), sorted(rules(old, new)))
+def readonly_dropped(n):
+    S(n)["Order"]["properties"]["id"].pop("readOnly")
+    P(n)["/orders"]["post"]["requestBody"]["content"]["application/json"]["schema"] = {"$ref": "#/components/schemas/Order"}
+old = base(); P(old)["/orders"]["post"]["requestBody"]["content"]["application/json"]["schema"] = {"$ref": "#/components/schemas/Order"}
+new = copy.deepcopy(base()); readonly_dropped(new)
+check("required readOnly property loses readOnly", "REQ-PROPERTY-REQUIRED" in rules(old, new), sorted(rules(old, new)))
+case("response property becomes writeOnly", lambda n: S(n)["Order"]["properties"]["note"].update({"writeOnly": True}),
+     ["RESP-PROPERTY-REMOVED"], "BREAKING")
+case("request property becomes readOnly", lambda n: S(n)["Line"]["properties"]["sku"].update({"readOnly": True}),
+     ["REQ-PROPERTY-READONLY"], "RISKY")
+old = base(); S(old)["NewOrder"]["properties"]["meta"] = {}
+new = copy.deepcopy(old); S(new)["NewOrder"]["properties"]["meta"] = {"type": "string"}
+check("type added to an untyped request property", "REQ-TYPE-CHANGED" in rules(old, new), sorted(rules(old, new)))
+check("type removed from a request property", verdict(new, old) == "COMPATIBLE", sorted(rules(new, old)))
 case("readOnly property required in request is ignored", lambda n: S(n)["Order"].update({"required": ["id", "status", "total"]}),
      want_verdict="COMPATIBLE")
 
@@ -189,6 +239,46 @@ case("error status added", lambda n: P(n)["/orders/{orderId}"]["get"]["responses
     {"429": {"description": "slow down"}}), ["RESPONSE-STATUS-ADDED"], "COMPATIBLE")
 case("response media type removed", lambda n: P(n)["/orders/{orderId}"]["get"]["responses"]["200"].update(
     {"content": {"application/xml": {"schema": {"type": "object"}}}}), ["RESPONSE-MEDIA-TYPE-REMOVED"], "BREAKING")
+def shared_removed(n):
+    S(n)["Order"]["properties"].pop("note")
+old = base(); new = copy.deepcopy(old); shared_removed(new)
+f_, _ = cs.compare_specs(old, new)
+wheres = {i["where"].split(" ")[0] + " " + i["where"].split(" ")[1] for i in f_.items if i["rule"] == "RESP-PROPERTY-REMOVED"}
+check("shared schema reported in every operation", {"GET /orders", "POST /orders", "GET /orders/{}"} <= wheres, sorted(wheres))
+case("response maxLength raised", lambda n: S(n)["Money"]["properties"]["currency"].update({"maxLength": 10}),
+     ["RESP-CONSTRAINT-WIDENED"], "RISKY")
+case("response format added", lambda n: S(n)["Money"]["properties"]["amount"].update({"format": "int64"}),
+     want_verdict="COMPATIBLE")
+old = base(); S(old)["Money"]["properties"]["amount"]["format"] = "int32"
+new = copy.deepcopy(old); S(new)["Money"]["properties"]["amount"]["format"] = "int64"
+check("response format int32 to int64", "RESP-FORMAT-CHANGED" in rules(old, new), sorted(rules(old, new)))
+def with_header(required):
+    def m(n):
+        P(n)["/orders/{orderId}"]["get"]["responses"]["200"]["headers"] = {
+            "ETag": {"required": required, "schema": {"type": "string"}}}
+    return m
+old = base(); with_header(True)(old); new = copy.deepcopy(old); with_header(False)(new)
+check("response header no longer required", "RESPONSE-HEADER-OPTIONAL" in rules(old, new), sorted(rules(old, new)))
+new = copy.deepcopy(old); P(new)["/orders/{orderId}"]["get"]["responses"]["200"]["headers"]["etag"] = \
+    P(new)["/orders/{orderId}"]["get"]["responses"]["200"]["headers"].pop("ETag")
+check("response header case-insensitive", verdict(old, new) == "COMPATIBLE", sorted(rules(old, new)))
+P(new)["/orders/{orderId}"]["get"]["responses"]["200"]["headers"]["etag"]["schema"] = {"type": "integer"}
+check("response header type changed", "RESP-TYPE-CHANGED" in rules(old, new), sorted(rules(old, new)))
+def discriminated(n):
+    S(n)["Pet"] = {"type": "object", "required": ["kind"], "properties": {"kind": {"type": "string"}},
+                   "discriminator": {"propertyName": "kind", "mapping": {"cat": "#/components/schemas/Line",
+                                                                         "dog": "#/components/schemas/Line"}}}
+    P(n)["/pets"] = {"post": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Pet"}}}},
+                              "responses": {"200": {"description": "ok", "content": {"application/json": {
+                                  "schema": {"$ref": "#/components/schemas/Pet"}}}}}}}
+old = base(); discriminated(old)
+new = copy.deepcopy(old); S(new)["Pet"]["discriminator"]["propertyName"] = "type"
+check("discriminator property changed", "DISCRIMINATOR-CHANGED" in rules(old, new), sorted(rules(old, new)))
+new = copy.deepcopy(old); S(new)["Pet"]["discriminator"]["mapping"].pop("dog")
+check("discriminator value removed", "DISCRIMINATOR-VALUE-REMOVED" in rules(old, new), sorted(rules(old, new)))
+new = copy.deepcopy(old); S(new)["Pet"]["discriminator"]["mapping"]["fish"] = "#/components/schemas/Line"
+check("discriminator value added", "DISCRIMINATOR-VALUE-ADDED" in rules(old, new) and verdict(old, new) == "RISKY",
+      sorted(rules(old, new)))
 case("recursive schema change terminates", lambda n: S(n)["Order"]["properties"].update({"parent": {"$ref": "#/components/schemas/Order"}}),
      want_verdict="COMPATIBLE")
 
@@ -200,6 +290,14 @@ case("extra scope required", lambda n: P(n)["/orders"]["post"].update({"security
 case("alternative scheme added", lambda n: P(n)["/orders"]["post"].update({"security": [{"oauth": ["orders:write"]}, {"key": []}]}),
      want_verdict="COMPATIBLE")
 case("security removed", lambda n: P(n)["/orders"]["post"].pop("security"), ["SECURITY-REMOVED"], "COMPATIBLE")
+
+case("apiKey header renamed", lambda n: n["components"]["securitySchemes"]["key"].update({"name": "X-Api-Key"}),
+     ["SECURITY-SCHEME-CHANGED"], "BREAKING")
+case("oauth token URL changed", lambda n: n["components"]["securitySchemes"].update({"oauth": {"type": "oauth2", "flows": {
+    "clientCredentials": {"tokenUrl": "https://auth.example.com/token2", "scopes": {}}}}}), want_verdict="COMPATIBLE")
+old = base(); old["components"]["securitySchemes"]["oauth"]["flows"] = {"clientCredentials": {"tokenUrl": "https://a/t", "scopes": {}}}
+new = copy.deepcopy(old); new["components"]["securitySchemes"]["oauth"]["flows"]["clientCredentials"]["tokenUrl"] = "https://b/t"
+check("oauth token URL changed", "SECURITY-FLOW-CHANGED" in rules(old, new), sorted(rules(old, new)))
 
 # ---- servers
 case("server removed", lambda n: n.update({"servers": [{"url": "https://api.example.com/v2"}]}), ["SERVER-REMOVED"], "RISKY")
@@ -236,6 +334,14 @@ check("swagger param type", "REQ-TYPE-CHANGED" in rules(SW, sw4), sorted(rules(S
 sw5 = copy.deepcopy(SW); sw5["basePath"] = "/v2"
 check("swagger basePath", "SERVER-REMOVED" in rules(SW, sw5), sorted(rules(SW, sw5)))
 check("swagger identical", verdict(SW, copy.deepcopy(SW)) == "COMPATIBLE")
+sw6 = copy.deepcopy(SW); sw6["paths"]["/pets"]["post"]["parameters"].append(
+    {"name": "tags", "in": "query", "type": "array", "items": {"type": "string"}})
+sw7 = copy.deepcopy(sw6); sw7["paths"]["/pets"]["post"]["parameters"][-1]["collectionFormat"] = "multi"
+check("swagger collectionFormat changed", "PARAM-STYLE-CHANGED" in rules(sw6, sw7), sorted(rules(sw6, sw7)))
+sw8 = copy.deepcopy(SW); sw8["schemes"] = ["https"]
+o3 = {"openapi": "3.0.3", "info": SW["info"], "servers": [{"url": "https://api.example.com/v1"}], "paths": {}}
+check("swagger host matches 3.0 server", "SERVER-REMOVED" not in rules(sw8, o3) and "SERVER-REMOVED" not in rules(SW, o3),
+      sorted(rules(SW, o3)))
 
 # ---- OpenAPI 3.1 type arrays
 o31 = {"openapi": "3.1.0", "info": {"title": "x", "version": "1"}, "paths": {"/a": {"get": {"responses": {"200": {
@@ -326,6 +432,12 @@ with tempfile.TemporaryDirectory() as td:
         fh.write("not: an api\n")
     r = subprocess.run([sys.executable, script, bad_p, old_p, "--exit-code"], capture_output=True, text=True, encoding="utf-8")
     check("cli unreadable exit 3", r.returncode == 3 and "specshift:" in r.stderr, r.stderr)
+
+# ---- the two editions share one rule catalogue
+cat = [os.path.join(ROOT, *parts, "skills", "compare", "references", "rules.md") for parts in ((), ("plugin",))]
+if all(os.path.isfile(c) for c in cat):
+    check("rule catalogue identical in both editions",
+          open(cat[0], encoding="utf-8").read() == open(cat[1], encoding="utf-8").read(), "copy plugin/ over the root one")
 
 for f_ in FAILS:
     print("FAIL ", f_)

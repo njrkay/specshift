@@ -30,6 +30,9 @@ the code unless the user asks for a fix to be made.
 
 ## 2. Run the analyzer
 
+Running the analyzer and `git` needs a shell, which this skill's own tools (Read, Glob, Grep) do
+not include: Claude Code asks the user for permission the first time.
+
 ```bash
 python3 ${CLAUDE_SKILL_DIR}/scripts/compare_specs.py <old> <new> --include-info
 ```
@@ -41,8 +44,8 @@ python3 ${CLAUDE_SKILL_DIR}/scripts/compare_specs.py <old> <new> --include-info
   RISKY, for use in CI.
 - If it reports that YAML uses anchors, aliases or tags, ask for the file as JSON, or check
   whether PyYAML is installed (the script uses it automatically when present).
-- If Python is not available at all, compare the two files by hand using the rules in
-  section 4, and say the review was manual.
+- If Python is not available at all, or the user declines, compare the two files by hand using
+  [references/rules.md](references/rules.md), and say the review was manual.
 
 ## 3. Write the review
 
@@ -61,18 +64,23 @@ Quote rule IDs only when the user is going to look them up or wire the script in
 
 ## 4. What the rules mean
 
-A change is breaking when a client built against the old version can fail against the new one.
+The full catalogue, with severities, is in [references/rules.md](references/rules.md); the
+analyzer implements it except for webhooks and callbacks. In short: a change is breaking when a
+client built against the old version can fail against the new one.
 Requests and responses are judged in opposite directions:
 
 - **Requests (the client sends):** narrowing breaks: a new required parameter or property, an
   optional one becoming required, a removed enum value, a lower maximum or higher minimum, a
   new pattern, a type that no longer accepts the old values, a removed media type, closing
-  `additionalProperties`, new authentication or extra OAuth scopes.
+  `additionalProperties`, a changed `style`/`explode`, new authentication or extra OAuth scopes,
+  a redefined security scheme.
 - **Responses (the server sends):** removing or widening breaks: a removed property, a property
   no longer in `required`, a changed type, a value that can now be null, a removed success
-  status or media type, a removed response header. New enum values are risky.
+  status or media type, a removed or no-longer-required response header, a property that became
+  `writeOnly`. New enum values, new subtypes, and widened limits or changed formats are risky.
 - **Not breaking:** new operations, optional parameters, optional request properties, new
-  response properties, new error statuses, widened request limits, deprecation markers.
+  response properties, new error statuses, widened request limits, deprecation markers, a
+  renamed path parameter, a 3.0 exclusive bound rewritten in 3.1 form.
 
 `readOnly` properties are ignored on the request side and `writeOnly` ones on the response side.
 `allOf` parts are merged; `oneOf`/`anyOf` alternatives are compared by position.

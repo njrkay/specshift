@@ -101,6 +101,28 @@ def param_schema_v2(p: dict) -> dict:
     return {k: p[k] for k in keys if k in p}
 
 
+V2_COLLECTION = {"csv": "form", "multi": "form", "ssv": "spaceDelimited", "pipes": "pipeDelimited", "tsv": "tsv"}
+
+
+def param_style(p: dict, loc: str, v2: bool, schema) -> tuple | None:
+    """How the client serialises the parameter: (style, explode), with explode None where it makes no
+    difference (single values). Swagger 2.0 collectionFormat is mapped onto the 3.x styles."""
+    if not v2 and "content" in p and "schema" not in p:
+        return None
+    t = (schema.get("type") if isinstance(schema, dict) else None) or p.get("type")
+    multi = t in ("array", "object") or (isinstance(t, list) and bool({"array", "object"} & set(t)))
+    if v2:
+        cf = p.get("collectionFormat", "csv") if t == "array" else None
+        if loc == "query":
+            style = V2_COLLECTION.get(cf, cf) if cf else "form"
+        else:
+            style = "simple" if cf in (None, "csv") else cf
+        return (style, (cf == "multi") if multi else None)
+    style = p.get("style") or ("form" if loc in ("query", "cookie") else "simple")
+    explode = p.get("explode", style == "form")
+    return (style, bool(explode) if multi else None)
+
+
 def operations(spec: dict, r: Resolver) -> dict:
     """{'GET /users/{}': op} with parameters, body, responses and security normalised."""
     out = {}
@@ -116,6 +138,7 @@ def operations(spec: dict, r: Resolver) -> dict:
         if not isinstance(item, dict):
             continue
         shared = item.get("parameters") or []
+        template = re.findall(r"\{([^}]*)\}", path)   # path parameters are matched by position
         for method in METHODS:
             op = r.deref(item.get(method))
             if not isinstance(op, dict):
@@ -140,13 +163,16 @@ def operations(spec: dict, r: Resolver) -> dict:
                         form_required.append(p["name"])
                     continue
                 name = p["name"].lower() if loc == "header" else p["name"]
+                if loc == "path" and p["name"] in template:
+                    name = "{%d}" % template.index(p["name"])
                 schema = p.get("schema")
                 if schema is None and isinstance(p.get("content"), dict) and p["content"]:
                     schema = next(iter(p["content"].values())).get("schema")
                 if schema is None:
                     schema = param_schema_v2(p)
                 params[(loc, name)] = {"name": p["name"], "in": loc, "required": bool(p.get("required")) or loc == "path",
-                                       "schema": schema or {}, "deprecated": bool(p.get("deprecated"))}
+                                       "schema": schema or {}, "deprecated": bool(p.get("deprecated")),
+                                       "style": param_style(p, loc, v2, r.deref(schema or {}))}
             if form:
                 cts = [c for c in (op.get("consumes") or consumes_root)
                        if "form" in c] or ["application/x-www-form-urlencoded"]
@@ -172,7 +198,8 @@ def operations(spec: dict, r: Resolver) -> dict:
                 for hn, h in (resp.get("headers") or {}).items():
                     h = r.deref(h)
                     if isinstance(h, dict):
-                        headers[hn.lower()] = h.get("schema") or param_schema_v2(h)
+                        headers[hn.lower()] = {"schema": h.get("schema") or param_schema_v2(h),
+                                               "required": h.get("required") is True}
                 responses[str(code).upper()] = {"content": content, "headers": headers}
             sec = op.get("security", root_security)
             out[f"{method.upper()} {norm_path(path)}"] = {
@@ -206,7 +233,7 @@ def types_of(s: dict) -> set:
             types.add("object")
         if "items" in s:
             types.add("array")
-    if s.get("nullable") is True:
+    if s.get("nullable") is True or s.get("x-nullable") is True:   # 3.0, and the common Swagger 2.0 extension
         types.add("null")
     if "enum" in s and isinstance(s["enum"], list) and None in s["enum"]:
         types.add("null")
@@ -250,7 +277,8 @@ def merge_allof(s: dict, r: Resolver, depth=0) -> dict:
 class SchemaDiff:
     def __init__(self, ro: Resolver, rn: Resolver, findings: Findings):
         self.ro, self.rn, self.f = ro, rn, findings
-        self.seen: set = set()
+        self.active: set = set()
+        self.done: dict = {}
         self.keep: list = []
 
     def compare(self, old, new, where: str, direction: str, depth: int = 0):
@@ -263,10 +291,23 @@ class SchemaDiff:
         if not isinstance(old, dict) or not isinstance(new, dict):
             return
         key = (id(old), id(new), direction)
-        if key in self.seen:
+        if key in self.active:   # a recursive type: already being compared further up
             return
-        self.seen.add(key)
+        if key in self.done:     # a shared schema compared before: report it here too
+            prefix, items = self.done[key]
+            for i in items:
+                self.f.items.append({**i, "where": where + i["where"][len(prefix):]})
+            return
+        self.active.add(key)
         self.keep.append((old, new))   # keep the objects alive so their ids stay unique
+        start = len(self.f.items)
+        try:
+            self._compare(old, new, where, direction, depth)
+        finally:
+            self.active.discard(key)
+        self.done[key] = (where, self.f.items[start:])
+
+    def _compare(self, old, new, where, direction, depth):
         old, new = merge_allof(old, self.ro), merge_allof(new, self.rn)
         for s, label in ((old, "old"), (new, "new")):
             if "x-specshift-unresolved" in s:
@@ -276,6 +317,9 @@ class SchemaDiff:
                 return
         req = direction == "request"
         to, tn = types_of(old), types_of(new)
+        if req and not to and tn - {"null"} and not any(k in old for k in ("enum", "const", "oneOf", "anyOf", "not")):
+            self.f.add("breaking", "REQ-TYPE-CHANGED", where,
+                       f"accepted any type and is now limited to {fmt_types(tn)}; clients sending other types are rejected")
         if to and tn:
             if req and not (to - {"null"}) <= widen(tn):
                 self.f.add("breaking", "REQ-TYPE-CHANGED", where,
@@ -296,6 +340,7 @@ class SchemaDiff:
         self.constraints(old, new, where, req)
         if "object" in (to | tn) or "properties" in old or "properties" in new:
             self.objects(old, new, where, direction, depth)
+        self.discriminator(old, new, where, req)
         if "items" in old or "items" in new:
             self.compare(old.get("items"), new.get("items"), where + "[]", direction, depth + 1)
         for comb in ("oneOf", "anyOf"):
@@ -311,8 +356,32 @@ class SchemaDiff:
             for i in range(min(len(o), len(n))):
                 self.compare(o[i], n[i], f"{where}<{comb}[{i}]>", direction, depth + 1)
 
+    def discriminator(self, old, new, where, req):
+        do, dn = old.get("discriminator"), new.get("discriminator")
+        if not isinstance(do, dict):
+            return
+        dn = dn if isinstance(dn, dict) else {}
+        po, pn = do.get("propertyName"), dn.get("propertyName")
+        if po and pn and po != pn or (po and not pn and not req):
+            self.f.add("breaking", "DISCRIMINATOR-CHANGED", where,
+                       f"discriminator property changed from {po} to {pn or 'none'}; clients pick the wrong type or none")
+            return
+        mo, mn = do.get("mapping") or {}, dn.get("mapping") or {}
+        if not (isinstance(mo, dict) and isinstance(mn, dict) and mo and mn):
+            return
+        if req and set(mo) - set(mn):
+            self.f.add("breaking", "DISCRIMINATOR-VALUE-REMOVED", where,
+                       f"discriminator no longer accepts {short_list(sorted(set(mo) - set(mn)))}")
+        if not req and set(mn) - set(mo):
+            self.f.add("risky", "DISCRIMINATOR-VALUE-ADDED", where,
+                       f"can now return the subtypes {short_list(sorted(set(mn) - set(mo)))}; clients that only know the old ones fail")
+
     def enum(self, old, new, where, req):
         eo, en = old.get("enum"), new.get("enum")
+        if not isinstance(eo, list) and "const" in old:
+            eo = [old["const"]]
+        if not isinstance(en, list) and "const" in new:
+            en = [new["const"]]
         if not isinstance(eo, list) and not isinstance(en, list):
             return
         so = {json.dumps(x, sort_keys=True) for x in eo} if isinstance(eo, list) else None
@@ -333,37 +402,72 @@ class SchemaDiff:
                            "announce new values ahead of time, and document that clients must tolerate unknown values")
 
     def constraints(self, old, new, where, req):
-        if not req:
-            return
         def num(s, k):
             v = s.get(k)
             return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-        checks = (("maxLength", "lower"), ("maxItems", "lower"), ("maximum", "lower"), ("maxProperties", "lower"),
-                  ("minLength", "higher"), ("minItems", "higher"), ("minimum", "higher"), ("minProperties", "higher"))
+
+        def bound(s, side):
+            """The effective (value, exclusive) bound: 3.0 and Swagger 2.0 spell an exclusive bound as
+            minimum + exclusiveMinimum: true, 3.1 as exclusiveMinimum: <number>."""
+            k, xk = ("minimum", "exclusiveMinimum") if side == "min" else ("maximum", "exclusiveMaximum")
+            v, x = num(s, k), s.get(xk)
+            best = (v, x is True) if v is not None else None
+            if num(s, xk) is not None and (best is None or tighter((x, True), best, side)):
+                best = (x, True)
+            return best
+
+        def tighter(a, b, side):
+            if a[0] != b[0]:
+                return a[0] > b[0] if side == "min" else a[0] < b[0]
+            return a[1] and not b[1]
+
+        def show(b, side):
+            if b is None:
+                return "unset"
+            return ("> " if side == "min" else "< ") + str(b[0]) if b[1] else str(b[0])
+
+        for side in ("min", "max"):
+            bo, bn = bound(old, side), bound(new, side)
+            name = "minimum" if side == "min" else "maximum"
+            if req and bn is not None and (bo is None or tighter(bn, bo, side)):
+                self.f.add("breaking", "REQ-CONSTRAINT-TIGHTENED", where,
+                           f"{name} tightened from {show(bo, side)} to {show(bn, side)}; values that were valid are now rejected")
+            if not req and bo is not None and (bn is None or tighter(bo, bn, side)):
+                self.f.add("risky", "RESP-CONSTRAINT-WIDENED", where,
+                           f"{name} widened from {show(bo, side)} to {show(bn, side)}; clients that validate responses may reject new values")
+        checks = (("maxLength", "lower"), ("maxItems", "lower"), ("maxProperties", "lower"),
+                  ("minLength", "higher"), ("minItems", "higher"), ("minProperties", "higher"))
         for k, bad in checks:
             vo, vn = num(old, k), num(new, k)
-            if vn is None:
-                continue
-            if (vo is None) or (bad == "lower" and vn < vo) or (bad == "higher" and vn > vo):
+            tight = lambda a, b: (a < b) if bad == "lower" else (a > b)  # noqa: E731
+            if req and vn is not None and (vo is None or tight(vn, vo)):
                 was = "unset" if vo is None else vo
                 self.f.add("breaking", "REQ-CONSTRAINT-TIGHTENED", where,
                            f"{k} tightened from {was} to {vn}; values that were valid are now rejected")
-        for k in ("exclusiveMaximum", "exclusiveMinimum"):
-            if old.get(k) is not True and new.get(k) is True:
-                self.f.add("breaking", "REQ-CONSTRAINT-TIGHTENED", where, f"{k} turned on; the boundary value is now rejected")
-            vo, vn = num(old, k), num(new, k)
-            if vn is not None and (vo is None or (k == "exclusiveMaximum" and vn < vo) or (k == "exclusiveMinimum" and vn > vo)):
-                self.f.add("breaking", "REQ-CONSTRAINT-TIGHTENED", where, f"{k} tightened to {vn}")
+            if not req and vo is not None and (vn is None or tight(vo, vn)):
+                self.f.add("risky", "RESP-CONSTRAINT-WIDENED", where,
+                           f"{k} widened from {vo} to {'unset' if vn is None else vn}; clients that validate responses or "
+                           "size buffers by it may fail")
+        fo, fn = old.get("format"), new.get("format")
+        if req and fn and fn != fo:
+            self.f.add("risky", "REQ-FORMAT-CHANGED", where, f"format changed from {fo or 'none'} to {fn}")
+        if not req and fo and fn != fo:
+            self.f.add("risky", "RESP-FORMAT-CHANGED", where,
+                       f"format changed from {fo} to {fn or 'none'}; clients parsing the old format may fail")
+        if not req:
+            return
         po, pn = old.get("pattern"), new.get("pattern")
         if pn and pn != po:
             self.f.add("breaking" if not po else "risky", "REQ-PATTERN-CHANGED", where,
                        f"pattern {'added' if not po else 'changed'}: {pn}; values that matched before may be rejected")
-        fo, fn = old.get("format"), new.get("format")
-        if fn and fn != fo:
-            self.f.add("risky", "REQ-FORMAT-CHANGED", where, f"format changed from {fo or 'none'} to {fn}")
         mo, mn = num(old, "multipleOf"), num(new, "multipleOf")
-        if mn is not None and mn != mo:
-            self.f.add("breaking", "REQ-CONSTRAINT-TIGHTENED", where, f"multipleOf set to {mn}")
+        if mn and (mo is None or abs(mo / mn - round(mo / mn)) > 1e-9):
+            self.f.add("breaking", "REQ-CONSTRAINT-TIGHTENED", where,
+                       f"multipleOf changed from {mo if mo is not None else 'unset'} to {mn}; values that were valid are now rejected")
+        if "default" in old and old.get("default") != new.get("default"):
+            self.f.add("risky", "REQ-DEFAULT-CHANGED", where,
+                       f"default changed from {json.dumps(old['default'])} to "
+                       f"{json.dumps(new['default']) if 'default' in new else 'none'}; clients that leave it out get different behaviour")
 
     def objects(self, old, new, where, direction, depth):
         req = direction == "request"
@@ -378,13 +482,19 @@ class SchemaDiff:
             return isinstance(p, dict) and p.get(key) is True
 
         if req:
-            for name in sorted(rn - ro):
-                if flag(new, name, "readOnly"):
-                    continue
+            # a required readOnly property is not sent by clients, so it does not count as required
+            ero = {n for n in ro if not flag(old, n, "readOnly")}
+            ern = {n for n in rn if not flag(new, n, "readOnly")}
+            for name in sorted(ern - ero):
                 self.f.add("breaking", "REQ-PROPERTY-REQUIRED", f"{where}.{name}",
-                           "is now required; requests that leave it out are rejected" if name in po
+                           ("is no longer readOnly and is required; clients never sent it" if name in ro
+                            else "is now required; requests that leave it out are rejected") if name in po
                            else "is a new required property; existing requests do not send it",
                            "make it optional with a server-side default")
+            for name in sorted(set(po) & set(pn)):
+                if flag(new, name, "readOnly") and not flag(old, name, "readOnly"):
+                    self.f.add("risky", "REQ-PROPERTY-READONLY", f"{where}.{name}",
+                               "is now readOnly; the server ignores or rejects it in requests, so clients that send it lose that input")
             for name in sorted(set(po) - set(pn)):
                 if flag(old, name, "readOnly"):
                     continue
@@ -398,6 +508,9 @@ class SchemaDiff:
             if ap_old is not False and ap_new is False:
                 self.f.add("breaking", "REQ-ADDITIONAL-PROPERTIES-CLOSED", where,
                            "no longer allows properties beyond the listed ones; requests with extra fields are rejected")
+            elif (ap_old is True or ap_old == {}) and isinstance(ap_new, dict) and ap_new:
+                self.f.add("risky", "REQ-ADDITIONAL-PROPERTIES-NARROWED", where,
+                           "extra properties must now match a schema; requests with other extra values may be rejected")
         else:
             for name in sorted(set(po) - set(pn)):
                 if flag(old, name, "writeOnly"):
@@ -405,8 +518,13 @@ class SchemaDiff:
                 self.f.add("breaking", "RESP-PROPERTY-REMOVED", f"{where}.{name}",
                            "was removed from the response; clients reading it get nothing",
                            "keep returning it (mark it deprecated) until clients stop reading it")
+            for name in sorted(set(po) & set(pn)):
+                if flag(new, name, "writeOnly") and not flag(old, name, "writeOnly"):
+                    self.f.add("breaking", "RESP-PROPERTY-REMOVED", f"{where}.{name}",
+                               "is now writeOnly, so it is no longer returned; clients reading it get nothing",
+                               "keep returning it until clients stop reading it")
             for name in sorted(ro - rn):
-                if name in pn and not flag(old, name, "writeOnly"):
+                if name in pn and not flag(old, name, "writeOnly") and not flag(new, name, "writeOnly"):
                     self.f.add("breaking", "RESP-PROPERTY-OPTIONAL", f"{where}.{name}",
                                "is no longer guaranteed in the response; clients that rely on it may fail",
                                "keep it required, or return a default value")
@@ -477,6 +595,62 @@ def compare_security(old, new, where, f: Findings):
                   "keep the old requirement as an alternative until clients have the new credentials or scopes")
 
 
+def server_urls(spec: dict) -> set:
+    urls = {s["url"].rstrip("/") for s in (spec.get("servers") or [])
+            if isinstance(s, dict) and isinstance(s.get("url"), str)}
+    if str(spec.get("swagger", "")).startswith("2") and (spec.get("host") or spec.get("basePath")):
+        rest = f"{spec.get('host', '')}{spec.get('basePath', '')}".rstrip("/")
+        schemes = spec.get("schemes") or [None]
+        urls |= {f"{sc}://{rest}" if sc and spec.get("host") else rest for sc in schemes}
+    return urls
+
+
+def same_server(a: str, b: str) -> bool:
+    """Equal, or equal apart from a scheme that one side does not state (Swagger 2.0 without `schemes`)."""
+    if a == b:
+        return True
+    strip = lambda u: re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://", "", u)  # noqa: E731
+    return ("://" not in a or "://" not in b) and strip(a) == strip(b)
+
+
+def security_schemes(spec: dict) -> dict:
+    comps = spec.get("components") if isinstance(spec.get("components"), dict) else {}
+    found = spec.get("securityDefinitions") or comps.get("securitySchemes") or {}
+    return found if isinstance(found, dict) else {}
+
+
+def compare_security_schemes(old: dict, new: dict, f: Findings):
+    """A scheme kept under the same name but defined differently: clients send the old credentials."""
+    ro, rn = Resolver(old), Resolver(new)
+    so, sn = security_schemes(old), security_schemes(new)
+    for name in sorted(set(so) & set(sn)):
+        a, b = ro.deref(so[name]), rn.deref(sn[name])
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            continue
+        ta, tb = a.get("type"), b.get("type")
+        ta, tb = ("http" if ta == "basic" else ta), ("http" if tb == "basic" else tb)
+        changed = [k for k in ("in", "name") if a.get(k) != b.get(k)]
+        if ta != tb:
+            changed.insert(0, "type")
+        elif ta == "http" and str(a.get("scheme", "basic")).lower() != str(b.get("scheme", "basic")).lower():
+            changed.append("scheme")
+        if changed:
+            f.add("breaking", "SECURITY-SCHEME-CHANGED", f"security scheme {name}",
+                  f"{', '.join(changed)} changed; clients send credentials the old way and are rejected",
+                  "add the new definition under a new name as an alternative")
+            continue
+        fa = a.get("flows") if isinstance(a.get("flows"), dict) else ({a["flow"]: a} if a.get("flow") else {})
+        fb = b.get("flows") if isinstance(b.get("flows"), dict) else ({b["flow"]: b} if b.get("flow") else {})
+        for flow in sorted(set(fa) & set(fb)):
+            for k in ("authorizationUrl", "tokenUrl"):
+                if isinstance(fa[flow], dict) and isinstance(fb[flow], dict) and fa[flow].get(k) != fb[flow].get(k):
+                    f.add("risky", "SECURITY-FLOW-CHANGED", f"security scheme {name}",
+                          f"{flow} {k} changed; clients configured with the old URL cannot get tokens")
+        if set(fa) - set(fb) and fb:
+            f.add("breaking", "SECURITY-FLOW-CHANGED", f"security scheme {name}",
+                  f"OAuth flow(s) {', '.join(sorted(set(fa) - set(fb)))} removed; clients using them cannot get tokens")
+
+
 def compare_specs(old: dict, new: dict) -> tuple[Findings, dict]:
     f = Findings()
     ro, rn = Resolver(old), Resolver(new)
@@ -530,6 +704,11 @@ def compare_specs(old: dict, new: dict) -> tuple[Findings, dict]:
             if p["required"] and not op_["required"]:
                 f.add("breaking", "PARAM-NOW-REQUIRED", where, "was optional and is now required",
                       "keep it optional with a default")
+            so_, sn_ = op_["style"], p["style"]
+            if so_ and sn_ and (so_[0] != sn_[0] or (None not in (so_[1], sn_[1]) and so_[1] != sn_[1])):
+                f.add("breaking", "PARAM-STYLE-CHANGED", where,
+                      f"serialisation changed from style={so_[0]}, explode={so_[1]} to style={sn_[0]}, explode={sn_[1]}; "
+                      "clients still send values the old way", "keep the old style and explode values")
             sd.compare(op_["schema"], p["schema"], where, "request")
         for pk, p in sorted(o["params"].items()):
             if pk in n["params"]:
@@ -591,16 +770,20 @@ def compare_specs(old: dict, new: dict) -> tuple[Findings, dict]:
             for h in sorted(set(ho) - set(hn)):
                 f.add("breaking", "RESPONSE-HEADER-REMOVED", f"{key} response {code} header {h}",
                       "is no longer returned")
+            for h in sorted(set(ho) & set(hn)):
+                if ho[h]["required"] and not hn[h]["required"]:
+                    f.add("breaking", "RESPONSE-HEADER-OPTIONAL", f"{key} response {code} header {h}",
+                          "is no longer guaranteed; clients that rely on it may fail")
+                sd.compare(ho[h]["schema"], hn[h]["schema"], f"{key} response {code} header {h}", "response")
+
+    compare_security_schemes(old, new, f)
 
     # servers
-    so = {s.get("url") for s in (old.get("servers") or []) if isinstance(s, dict)}
-    sn = {s.get("url") for s in (new.get("servers") or []) if isinstance(s, dict)}
-    if old.get("host") or new.get("host"):
-        so |= {f"{old.get('host', '')}{old.get('basePath', '')}"}
-        sn |= {f"{new.get('host', '')}{new.get('basePath', '')}"}
-    if so and sn and so - sn:
+    so, sn = server_urls(old), server_urls(new)
+    gone = [u for u in sorted(so) if not any(same_server(u, v) for v in sn)]
+    if so and sn and gone:
         f.add("risky", "SERVER-REMOVED", "servers",
-              f"server URL(s) {', '.join(sorted(x for x in so - sn if x))} removed; clients configured with them break")
+              f"server URL(s) {', '.join(gone)} removed; clients configured with them break")
     unresolved = sorted(ro.unresolved | rn.unresolved)
     if unresolved:
         meta["unresolved_refs"] = unresolved
