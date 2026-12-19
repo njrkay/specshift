@@ -1,47 +1,30 @@
 # Changelog
 
-## 0.1.1 — 2026-12-19
+## 1.0.0 — 2026-12-19
 
-Rule catalogue (both editions; the full edition now ships the same `references/rules.md`):
+First release, in two editions.
 
-- New rules: parameter `style`/`explode` and Swagger 2.0 `collectionFormat` changes, changed
-  defaults, response headers that are no longer required and their schemas, discriminator
-  changes, redefined security schemes and OAuth flows, `readOnly`/`writeOnly` flips, a `type`
-  added to an untyped request schema, widened limits and changed formats in responses, `const`,
-  Swagger 2.0 `x-nullable`, webhooks and callbacks (directions swapped).
-- Exclusive bounds compare by their effective value, so a 3.0 `exclusiveMinimum: true` and its
-  3.1 number form are the same bound; `multipleOf` changed to a divisor of the old value is no
-  longer breaking.
-- Security: alternatives (OR) and schemes within one (AND) spelled out.
+Rule catalogue (`references/rules.md`, shared by both editions):
 
-Directory edition (`plugin/`):
+- Requests and responses judged in opposite directions: narrowing what the server accepts and
+  removing or widening what it returns are breaking.
+- Operations, security (alternatives and scopes, redefined schemes, OAuth flows), parameters
+  (location, required, `style`/`explode`, Swagger 2.0 `collectionFormat`), request bodies,
+  responses (statuses, media types, headers), schemas (types, nullability, enums and `const`,
+  limits with 3.0 and 3.1 exclusive bounds, patterns, formats, defaults, `additionalProperties`,
+  `readOnly`/`writeOnly`, `allOf`/`oneOf`/`anyOf`, discriminators), servers, webhooks and
+  callbacks, and the Swagger 2.0 mapping.
 
-- The skill asks before running `git show`, which its read-only tools do not cover, and falls
-  back to asking for the old file; guidance for reading large specs in sections with Grep and
-  Read.
-- README and description no longer overstate the catalogue or say that nothing leaves the
-  machine; the catalogue is linked from the README.
+Directory edition (`plugin/`, Markdown skill only):
 
-Analyzer (full edition):
+- `compare` skill: verdict-first compatibility review (BREAKING, RISKY, COMPATIBLE) with the
+  semantic-version bump and a fix for each finding. Reads large specs in sections, and asks
+  before using `git show` for an old version.
 
-- Fixed: renaming a path parameter (`/users/{id}` to `/users/{userId}`) was reported as a removed
-  and a new required parameter; path parameters now match by position.
-- Fixed: a 3.0 exclusive bound rewritten in 3.1 form was reported as tightened.
-- Fixed: a change in a schema shared by several operations was reported under the first one
-  only.
-- Fixed: a property that became `writeOnly` in a response, or lost `readOnly` while required in a
-  request, was not reported.
-- Fixed: a Swagger 2.0 `host` + `basePath` compared with the equivalent 3.x `servers` URL was
-  reported as a removed server.
-- Implements the new catalogue rules above.
+Full edition (repository root, local install):
 
-## 0.1.0 — 2026-12-19
-
-First release.
-
-- `compare` skill: verdict-first compatibility review of two OpenAPI 3.0/3.1 or Swagger 2.0
-  files, with the semantic-version bump and a fix for each finding.
-- `compare_specs.py`: rule engine for operations, parameters, request bodies, responses,
-  security and servers; follows internal `$ref`s with cycle protection, merges `allOf`, honours
-  `readOnly`/`writeOnly`. Standard library only.
+- `compare_specs.py`: standard-library analyzer that implements the catalogue, follows internal
+  `$ref`s with cycle protection, matches path parameters by position, and reports a change in a
+  shared schema under every operation that uses it. `--format json` and `--exit-code` for CI.
 - `miniyaml.py`: YAML reader for spec files when PyYAML is not installed.
+- 140 tests, run in CI on Linux, macOS and Windows.

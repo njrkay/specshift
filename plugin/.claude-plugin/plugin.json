@@ -1,7 +1,7 @@
 {
   "name": "specshift",
   "displayName": "Specshift",
-  "version": "0.1.1",
+  "version": "1.0.0",
   "description": "Finds breaking changes between two versions of an OpenAPI 3.0/3.1 or Swagger 2.0 API description: removed endpoints, new required parameters and properties, changed types, narrowed enums and limits, removed response fields, tightened security. Gives a verdict, the semantic-version bump and a fix for each finding, using a rule catalogue for requests, responses and schemas. Markdown instructions only: the plugin contains no code and sends nothing anywhere.",
   "author": {
     "name": "Karthik Renganathan",
